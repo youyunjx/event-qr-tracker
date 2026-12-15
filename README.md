@@ -1,7 +1,7 @@
 # Event QR Code Tracker
 
 **A QR code and link tracking tool for offline events and email campaigns.** Give every event, poster, flyer, email or
-social post its own QR code or link, and see how many people used each one, per day and per channel, in a Google Sheet.
+social post its own QR code or link, and see how many people used each one, per day and per channel, and how many unique visitors each one reached, in a Google Sheet.
 
 It's built for **nonprofits and small teams with limited budgets**, using tools you probably already have: a **Google Sheet**
 is the database and dashboard, **Google Apps Script** does the logging and makes the QR codes, and a **free Cloudflare Worker**
@@ -47,7 +47,7 @@ bound to a Google Sheet does the logging, and the Sheet is the database and the 
 QR code ──► https://event-qr.<subdomain>.workers.dev/event-a        (Cloudflare Worker)
               │ 1. look up "event-a" in its copy of Campaigns (refreshed from the Sheet every minute)
               │ 2. 302 redirect straight to destination_url (no page, no tap; ~0.1 s when warm)
-              └ 3. in the background: Apps Script ?api=log → append [timestamp, slug, event name, source] to Scans
+              └ 3. in the background: Apps Script ?api=log → append [timestamp, slug, event name, source, visitor ID] to Scans
 
 Older codes ──► https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec?e=event-a   (still work)
               "Thanks for scanning!" page → visitor taps Continue to site (logged when the page opens)
@@ -83,9 +83,10 @@ requirements.txt     qrcode[pil], python-dotenv
 | Tab | Columns | Who edits |
 |-----|---------|-----------|
 | **Campaigns** | `slug` · `name` · `source` · `destination_url` · `active` (checkbox), plus `qr_code` · `qr_file` · `tracker_link` | You, by hand (`qr_code`/`qr_file` are filled in by Generate QR codes; `tracker_link` is a formula) |
-| **Scans** | `timestamp` · `slug` · `event_name` · `source` | The script only (tab is protected with a warning) |
+| **Scans** | `timestamp` · `slug` · `event_name` · `source` · `visitor_id` · `new_visitor` | The script only (tab is protected with a warning) |
 | **Dashboard** | Per-campaign totals with source and first/last scan, scans per day per campaign, bar chart, optional start/end date in B3/B4 | Formulas only |
 | **Sources** | Scans per source, scans per event name × source, pie chart (uses the Dashboard's dates) | Formulas only |
+| **Audience** | Total unique visitors, scans per unique visitor, and per campaign: scans, unique visitors, new visitors, scans per visitor (uses the Dashboard's dates) | Formulas only |
 
 ### Campaign sources (offline, email, social, …)
 Give each channel of an event **its own row** with its own slug, the **same `name`**, and a `source`:
@@ -160,7 +161,7 @@ and choose **QR Tracker → Run setup**. The first time, Google asks for authori
 
 Run setup again if it stopped for authorization. The Sheet now has **Campaigns** (with 3 sample rows), **Scans** and **Dashboard** tabs.
 
-Choose **QR Tracker → Run self-tests**. A notice should say `All 25 tests passed`. The test logs one scan for the
+Choose **QR Tracker → Run self-tests**. A notice should say `All 27 tests passed`. The test logs one scan for the
 first active campaign and then deletes it again.
 
 > Time zone: `setup()` copies the `timeZone` from `appsscript.json` to the Sheet (**File → Settings → Time zone**).
@@ -244,8 +245,13 @@ To see the Worker's live logs, run `npx wrangler tail --config worker/wrangler.t
 Editing campaigns (names, destinations, active) needs **no** redeploy. It's just data in the Sheet.
 
 ## Known limitations
-- **No visitor details.** Apps Script doesn't give the script the visitor's IP address or device, so this version logs
-  the timestamp and event only. It doesn't log device type or unique visitors.
+- **Unique visitors are counted per browser.** Scans through the Worker links get an anonymous visitor ID: a random
+  string kept in a first-party cookie (`vid`, up to about 400 days), so repeat visits from the same browser are recognised.
+  One person on two phones counts as two visitors, iPhones may count a returning visitor as new after about a week,
+  and links opened inside apps like Instagram count separately. Older tap-page links have no visitor data.
+- **No personal details.** The tracker never stores IP addresses, device type or location. If your visitors are in a
+  region with cookie consent rules (for example the EU or UK), check whether you need to tell them about the cookie.
+  Run setup again after updating, so older Sheets get the new Scans columns and the Audience tab.
 - **Older codes still need a tap.** Codes made before the Worker point at the Apps Script page. Google only lets that page
   leave after a tap (`allow-top-navigation-by-user-activation`), so those visitors tap **Continue to site**. New codes
   go through the Worker and redirect instantly. Keep the Apps Script deployment live so the older codes keep working.
