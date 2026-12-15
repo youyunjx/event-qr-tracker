@@ -14,3 +14,10 @@ worker/.wrangler/
 .wrangler/
 .claude/
 INSTALL-NOTES.md
+
+# Extra installs (each has its own Config.gs, .clasp.json, wrangler.toml)
+installs/
+# Demo Worker config (private)
+worker/wrangler.demo.toml
+# Private working notes
+docs/
