@@ -8,18 +8,23 @@
  *
  * Tabs:
  *   Campaigns  slug | name | destination_url | active   (edited by hand)
- *   Scans      timestamp | slug | event_name            (written by this script only)
+ *   Scans      timestamp | slug | event_name | source | visitor_id | new_visitor   (written by this script only)
  *   Dashboard  formulas + chart                         (created by setup())
+ *   Audience   unique visitors per campaign             (created by setup())
  */
 
 const SHEET_CAMPAIGNS = 'Campaigns';
 const SHEET_SCANS = 'Scans';
 const SHEET_DASHBOARD = 'Dashboard';
 const SHEET_SOURCES = 'Sources';
+const SHEET_AUDIENCE = 'Audience';
 
 const CAMPAIGN_HEADERS = ['slug', 'name', 'source', 'destination_url', 'active']; // for a new Campaigns tab
 const CAMPAIGN_REQUIRED = ['slug', 'name', 'destination_url', 'active']; // `source` is optional
-const SCAN_HEADERS = ['timestamp', 'slug', 'event_name', 'source'];
+// visitor_id / new_visitor are filled in for scans through the Cloudflare Worker links (blank for the older tap-page links).
+// The visitor ID is a random string kept in a cookie on the visitor's browser. No IP address, device or location is stored.
+const SCAN_HEADERS = ['timestamp', 'slug', 'event_name', 'source', 'visitor_id', 'new_visitor'];
+const VISITOR_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
 // Each campaign row has a source (its channel); every scan of that row is logged with it.
 // Blank = offline; anything outside the slug character rules = other.
@@ -154,11 +159,15 @@ function clearCampaignCache() {
 // Logging
 // ---------------------------------------------------------------------------
 
-function logScan_(slug, eventName, source) {
+/**
+ * Appends one scan. `visitor` (optional, from the Worker) is {id, isNew}; pass it through sanitizeVisitor_ first.
+ */
+function logScan_(slug, eventName, source, visitor) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_SCANS);
   if (!sheet) throw new Error('Missing "' + SHEET_SCANS + '" tab. Run setup().');
 
-  const row = [new Date(), slug, eventName, source || SOURCE_DEFAULT];
+  const v = visitor || {};
+  const row = [new Date(), slug, eventName, source || SOURCE_DEFAULT, v.id || '', v.id ? !!v.isNew : ''];
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(LOCK_WAIT_MS)) {
     // Better to try an unlocked append than to drop the scan entirely.
@@ -172,6 +181,12 @@ function logScan_(slug, eventName, source) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Validates the visitor fields the Worker sends (?v = visitor ID, nv = 1 for a new visitor). Bad IDs are dropped. */
+function sanitizeVisitor_(p) {
+  const id = VISITOR_ID_PATTERN.test(String(p.v || '')) ? String(p.v) : '';
+  return { id: id, isNew: !!id && String(p.nv) === '1' };
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +252,7 @@ function setup() {
       .setDescription('Written by the QR tracker script. Do not edit by hand.')
       .setWarningOnly(true);
   } else {
-    addSourceColumnToScans_(scans);
+    upgradeScansTab_(scans);
   }
 
   const dashboard = getOrCreateSheet_(ss, SHEET_DASHBOARD);
@@ -248,10 +263,14 @@ function setup() {
   if (sources.getLastRow() === 0) buildSourcesTab_(sources);
   else writeSourcesFormulas_(sources);
 
+  const audience = getOrCreateSheet_(ss, SHEET_AUDIENCE);
+  if (audience.getLastRow() === 0) buildAudienceTab_(audience);
+  else writeAudienceFormulas_(audience);
+
   // Remove the empty default tab ("Sheet1", "工作表1", ...) a brand-new spreadsheet comes with.
   if (originalSheets.length === 1) {
     const defaultSheet = originalSheets[0];
-    const ours = [SHEET_CAMPAIGNS, SHEET_SCANS, SHEET_DASHBOARD, SHEET_SOURCES];
+    const ours = [SHEET_CAMPAIGNS, SHEET_SCANS, SHEET_DASHBOARD, SHEET_SOURCES, SHEET_AUDIENCE];
     if (ours.indexOf(defaultSheet.getName()) === -1 && defaultSheet.getLastRow() === 0) {
       ss.deleteSheet(defaultSheet);
     }
@@ -319,11 +338,16 @@ function writeTrackerLinkColumn_(sheet) {
   sheet.getRange(letter + ':' + letter).protect().setDescription(description).setWarningOnly(true);
 }
 
-/** Older Scans tabs had no source column: add it and mark existing scans as offline (the default). */
-function addSourceColumnToScans_(scans) {
-  const header = scans.getRange(1, 4);
-  if (String(header.getValue()).trim() === '') {
-    header.setValue('source').setFontWeight('bold').setBackground('#f1f3f4');
+/**
+ * Brings an older Scans tab up to date: adds any missing headers (source, visitor_id, new_visitor) and marks
+ * scans logged before sources existed as offline (the default). Visitor columns stay blank for old scans.
+ */
+function upgradeScansTab_(scans) {
+  const headerRange = scans.getRange(1, 1, 1, SCAN_HEADERS.length);
+  const headers = headerRange.getValues()[0];
+  if (SCAN_HEADERS.some(function (h, i) { return String(headers[i]).trim() === ''; })) {
+    headerRange.setValues([SCAN_HEADERS.map(function (h, i) { return String(headers[i]).trim() || h; })]);
+    headerRange.setFontWeight('bold').setBackground('#f1f3f4');
   }
   const lastRow = scans.getLastRow();
   if (lastRow < 2) return;
@@ -370,6 +394,51 @@ function writeSourcesFormulas_(sheet) {
   sheet.getRange('F4').setFormula(
     '=IFERROR(QUERY(Scans!A2:D, "select C, count(B)' + where +
     ' group by C pivot D label C \'Event\'", 0), "No scans in range yet")');
+}
+
+/**
+ * Audience tab: unique visitors per campaign, using the Dashboard's date range.
+ * Only scans through the Cloudflare Worker links carry a visitor ID; older tap-page links are not counted here.
+ */
+function buildAudienceTab_(sheet) {
+  sheet.getRange('A1').setValue('Audience').setFontSize(16).setFontWeight('bold');
+  sheet.getRange('A2').setValue('Counts scans through the instant-redirect (Cloudflare Worker) links; older tap-page links ' +
+    'have no visitor data. Uses the Start / End dates on the Dashboard tab. A "visitor" is one browser on one device: ' +
+    'one person on two phones counts twice, iPhones may count a returning visitor as new after about a week, and links ' +
+    'opened inside apps like Instagram count separately.').setFontColor('#777777').setFontStyle('italic');
+  sheet.getRange('A2:F2').merge().setWrap(true);
+  sheet.setRowHeight(2, 60);
+  sheet.setColumnWidth(1, 170);
+  sheet.setColumnWidth(2, 220);
+  sheet.setColumnWidths(3, 4, 140);
+  writeAudienceFormulas_(sheet);
+}
+
+function writeAudienceFormulas_(sheet) {
+  const lastRow = 6 + DASHBOARD_MAX_EVENTS;
+  const start = 'IF(Dashboard!$B$3="", 0, Dashboard!$B$3)';
+  const end = 'IF(Dashboard!$B$4="", 2958465, Dashboard!$B$4 + 1)';
+  // Criteria: within the date range and logged with a visitor ID (Worker scans).
+  const inRange = 'Scans!A2:A, ">="&' + start + ', Scans!A2:A, "<"&' + end + ', Scans!E2:E, "<>"';
+
+  sheet.getRange('A4').setValue('Total unique visitors').setFontWeight('bold');
+  sheet.getRange('B4').setFormula('=COUNTUNIQUEIFS(Scans!E2:E, ' + inRange + ')').setFontWeight('bold');
+  sheet.getRange('C4').setValue('Scans per unique visitor').setFontWeight('bold');
+  sheet.getRange('D4').setFormula('=IFERROR(ROUND(COUNTIFS(' + inRange + ') / B4, 2), "")').setFontWeight('bold');
+
+  sheet.getRange('A5:F5').setValues([['Slug', 'Event', 'Scans (with visitor data)', 'Unique visitors', 'New visitors',
+    'Scans per visitor']]).setFontWeight('bold').setBackground('#f1f3f4');
+  sheet.getRange('A6').setFormula('=ARRAY_CONSTRAIN(Dashboard!A8:B' + (7 + DASHBOARD_MAX_EVENTS) + ', ' +
+    DASHBOARD_MAX_EVENTS + ', 2)');
+  sheet.getRange('C6').setFormula('=BYROW(A6:A' + lastRow + ', LAMBDA(s, IF(s="", "", ' +
+    'COUNTIFS(Scans!B2:B, s, ' + inRange + '))))');
+  sheet.getRange('D6').setFormula('=BYROW(A6:A' + lastRow + ', LAMBDA(s, IF(s="", "", ' +
+    'COUNTUNIQUEIFS(Scans!E2:E, Scans!B2:B, s, ' + inRange + '))))');
+  sheet.getRange('E6').setFormula('=BYROW(A6:A' + lastRow + ', LAMBDA(s, IF(s="", "", ' +
+    'COUNTIFS(Scans!B2:B, s, Scans!F2:F, TRUE, ' + inRange + '))))');
+  sheet.getRange('F6').setFormula('=BYROW(A6:A' + lastRow + ', LAMBDA(s, IF(s="", "", ' +
+    'IFERROR(ROUND(COUNTIFS(Scans!B2:B, s, ' + inRange + ') / ' +
+    'COUNTUNIQUEIFS(Scans!E2:E, Scans!B2:B, s, ' + inRange + '), 2), ""))))');
 }
 
 function columnLetter_(n) {
@@ -530,6 +599,10 @@ function runTests() {
   check('normalizeSource_ defaults to offline', normalizeSource_(undefined) === 'offline' && normalizeSource_(' ') === 'offline');
   check('normalizeSource_ keeps a valid source', normalizeSource_('Email ') === 'email');
   check('normalizeSource_ maps junk to other', normalizeSource_('bad src!') === 'other');
+  const vis = sanitizeVisitor_({ v: 'AbCdEfGhIjKlMnOpQrStUv', nv: '1' });
+  check('sanitizeVisitor_ keeps a valid visitor ID', vis.id === 'AbCdEfGhIjKlMnOpQrStUv' && vis.isNew);
+  const badVis = sanitizeVisitor_({ v: '=HYPERLINK("x")', nv: '1' });
+  check('sanitizeVisitor_ drops a bad visitor ID', badVis.id === '' && !badVis.isNew);
   check('normalizeSlug_ rejects bad characters', normalizeSlug_('event a<script>') === '');
   check('normalizeSlug_ rejects empty', normalizeSlug_(undefined) === '');
   check('isSafeUrl_ allows https', isSafeUrl_('https://example.com/page?x=1'));

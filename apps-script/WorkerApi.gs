@@ -3,6 +3,7 @@
  *
  *   ?api=campaigns&key=…          {"campaigns": {"<slug>": {"url": "https://…", "active": true}}}
  *   ?api=log&e=<slug>&key=…       logs one scan with the campaign's name and source → {"ok": true}
+ *        optional: v (anonymous visitor ID), nv (1 = new visitor)
  *
  * The Worker redirects visitors instantly and calls the log endpoint in the background.
  */
@@ -27,7 +28,7 @@ function handleWorkerApi_(p) {
     const slug = normalizeSlug_(p.e);
     const campaign = slug ? getCampaign_(slug) : null;
     if (!campaign || !campaign.active) return json_({ ok: false, reason: 'unknown or inactive' });
-    logScan_(slug, campaign.name, campaign.source);
+    logScan_(slug, campaign.name, campaign.source, sanitizeVisitor_(p));
     return json_({ ok: true });
   }
 
